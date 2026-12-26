@@ -1,10 +1,10 @@
 import { useState, useEffect, useRef, useCallback } from "react";
+import { fetchMatchplay } from "@/lib/api";
 import { TournamentWithCoords } from "@/lib/matchplay";
+import { PersistentCache } from "@/lib/persistentCache";
 
 const CYCLE_DURATION_MS = 30_000;
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL
-  || `https://${import.meta.env.VITE_SUPABASE_PROJECT_ID}.supabase.co/functions/v1`;
-const apiKey = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY;
+const PROFILE_TTL_MS = 24 * 60 * 60 * 1000;
 
 export interface SpotlightMatch {
   playerNames: string[];
@@ -27,13 +27,37 @@ export interface SpotlightPlayer {
   activeRoundName: string | null;
 }
 
-async function fetchUserProfile(userId: number) {
-  const userRes = await fetch(
-    `${API_BASE_URL}/matchplay-proxy?endpoint=users/${userId}&includeIfpa=1`,
-    { headers: { apikey: apiKey, 'Content-Type': 'application/json' } }
-  );
-  if (!userRes.ok) return null;
-  return userRes.json();
+// Just the fields the spotlight uses, to keep localStorage small
+interface UserProfile {
+  avatar: string | null;
+  flag: string | null;
+  ifpaId: number | null;
+  worldRank: number | null;
+  countryRank: number | null;
+  stateRank: number | null;
+  countryCode: string | null;
+}
+
+const profileCache = new PersistentCache<UserProfile>("mapblitz:profiles", 500);
+
+async function fetchUserProfile(userId: number): Promise<UserProfile | null> {
+  const cached = profileCache.get(String(userId));
+  if (cached) return cached;
+
+  const json = await fetchMatchplay(`users/${userId}`);
+  if (!json) return null;
+
+  const profile: UserProfile = {
+    avatar: json.user?.avatar ?? null,
+    flag: json.user?.flag ?? null,
+    ifpaId: json.ifpa?.ifpaId ?? null,
+    worldRank: json.ifpa?.rank ?? null,
+    countryRank: json.ifpa?.countryRank ?? null,
+    stateRank: json.ifpa?.stateRank ?? null,
+    countryCode: json.ifpa?.countryCode ?? null,
+  };
+  profileCache.set(String(userId), profile, PROFILE_TTL_MS);
+  return profile;
 }
 
 async function fetchIfpaAvatar(ifpaId: number): Promise<string | null> {
@@ -63,25 +87,18 @@ function scorePlayer(avatar: string | null, worldRank: number | null): number {
 
 async function fetchActiveMatches(tournamentId: number, allPlayers: Array<{ playerId: number; name: string }>): Promise<{ matches: SpotlightMatch[]; roundName: string | null }> {
   try {
-    const [roundsRes, gamesRes] = await Promise.all([
-      fetch(`${API_BASE_URL}/matchplay-proxy?endpoint=tournaments/${tournamentId}/rounds`, {
-        headers: { apikey: apiKey, 'Content-Type': 'application/json' },
-      }),
-      fetch(`${API_BASE_URL}/matchplay-proxy?endpoint=tournaments/${tournamentId}/games&per_page=50`, {
-        headers: { apikey: apiKey, 'Content-Type': 'application/json' },
-      }),
+    const [roundsJson, gamesJson] = await Promise.all([
+      fetchMatchplay(`tournaments/${tournamentId}/rounds`),
+      fetchMatchplay(`tournaments/${tournamentId}/games`),
     ]);
 
-    if (!roundsRes.ok || !gamesRes.ok) return { matches: [], roundName: null };
+    if (!roundsJson || !gamesJson) return { matches: [], roundName: null };
 
-    const roundsJson = await roundsRes.json();
-    const gamesJson = await gamesRes.json();
-
-    const rounds = roundsJson?.data ?? [];
+    const rounds = roundsJson.data ?? [];
     const activeRound = rounds.find((r: { status: string }) => r.status === "started");
     if (!activeRound) return { matches: [], roundName: null };
 
-    const games = (gamesJson?.data ?? []).filter(
+    const games = (gamesJson.data ?? []).filter(
       (g: { roundId: number; status: string }) => g.roundId === activeRound.roundId
     );
 
@@ -117,19 +134,15 @@ async function fetchTournamentTopPlayer(tournament: TournamentWithCoords): Promi
   });
 
   try {
-    const tRes = await fetch(
-      `${API_BASE_URL}/matchplay-proxy?endpoint=tournaments/${tournament.tournamentId}&includePlayers=1`,
-      { headers: { apikey: apiKey, 'Content-Type': 'application/json' } }
-    );
-    if (!tRes.ok) return emptyResult();
+    const tJson = await fetchMatchplay(`tournaments/${tournament.tournamentId}`);
+    if (!tJson) return emptyResult();
 
-    const tJson = await tRes.json();
     const allPlayers: Array<{
       playerId: number;
       name: string;
       ifpaId: number | null;
       claimedBy: number | null;
-    }> = tJson?.data?.players ?? [];
+    }> = tJson.data?.players ?? [];
 
     if (allPlayers.length === 0) return emptyResult();
 
@@ -145,12 +158,12 @@ async function fetchTournamentTopPlayer(tournament: TournamentWithCoords): Promi
     const [profiles, matchData] = await Promise.all([
       Promise.all(
         batch.map(async (p) => {
-          if (!p.claimedBy) return { player: p, userJson: null };
+          if (!p.claimedBy) return { player: p, profile: null };
           try {
-            const userJson = await fetchUserProfile(p.claimedBy);
-            return { player: p, userJson };
+            const profile = await fetchUserProfile(p.claimedBy);
+            return { player: p, profile };
           } catch {
-            return { player: p, userJson: null };
+            return { player: p, profile: null };
           }
         })
       ),
@@ -158,17 +171,16 @@ async function fetchTournamentTopPlayer(tournament: TournamentWithCoords): Promi
     ]);
 
     const scored = await Promise.all(
-      profiles.map(async ({ player, userJson }) => {
-        let avatar: string | null = userJson?.user?.avatar ?? null;
-        const ifpa = userJson?.ifpa;
-        const worldRank: number | null = ifpa?.rank ?? null;
-        const countryRank: number | null = ifpa?.countryRank ?? null;
-        const stateRank: number | null = ifpa?.stateRank ?? null;
-        const country: string | null = ifpa?.countryCode ?? userJson?.user?.flag ?? null;
+      profiles.map(async ({ player, profile }) => {
+        let avatar = profile?.avatar ?? null;
+        const worldRank = profile?.worldRank ?? null;
+        const countryRank = profile?.countryRank ?? null;
+        const stateRank = profile?.stateRank ?? null;
+        const country = profile?.countryCode ?? profile?.flag ?? null;
 
-        if (!avatar && (player.ifpaId || ifpa?.ifpaId)) {
-          const id = player.ifpaId || ifpa?.ifpaId;
-          avatar = await fetchIfpaAvatar(id);
+        const ifpaId = player.ifpaId || profile?.ifpaId;
+        if (!avatar && ifpaId) {
+          avatar = await fetchIfpaAvatar(ifpaId);
         }
 
         return {
