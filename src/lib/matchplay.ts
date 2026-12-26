@@ -1,4 +1,5 @@
-import { supabase } from "@/integrations/supabase/client";
+import { matchplayUrl } from "@/lib/api";
+import { PersistentCache } from "@/lib/persistentCache";
 
 export interface Tournament {
   tournamentId: number;
@@ -36,29 +37,33 @@ export interface TournamentWithCoords extends Tournament {
   lng: number;
 }
 
-// Geocoding cache
-const geocodeCache = new Map<string, { lat: number; lng: number } | null>();
+const MINUTE_MS = 60 * 1000;
+const DAY_MS = 24 * 60 * MINUTE_MS;
+
+// Saved in localStorage so a reload doesn't look up every address again
+const geocodeCache = new PersistentCache<{ lat: number; lng: number } | null>("mapblitz:geocode", 1000);
 
 async function geocodeAddress(address: string): Promise<{ lat: number; lng: number } | null> {
-  if (geocodeCache.has(address)) {
-    return geocodeCache.get(address) || null;
-  }
+  const cached = geocodeCache.get(address);
+  if (cached !== undefined) return cached;
+
   try {
     const response = await fetch(
       `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(address)}&limit=1`,
       { headers: { 'User-Agent': 'MatchplayMapViewer/1.0' } }
     );
+    if (!response.ok) throw new Error(`Nominatim returned ${response.status}`);
     const data = await response.json();
-    if (data.length > 0) {
-      const result = { lat: parseFloat(data[0].lat), lng: parseFloat(data[0].lon) };
-      geocodeCache.set(address, result);
-      return result;
-    }
+    const result = data.length > 0
+      ? { lat: parseFloat(data[0].lat), lng: parseFloat(data[0].lon) }
+      : null;
+    geocodeCache.set(address, result, result ? 90 * DAY_MS : DAY_MS);
+    return result;
   } catch (e) {
     console.error('Geocode error:', e);
+    geocodeCache.set(address, null, 10 * MINUTE_MS);
+    return null;
   }
-  geocodeCache.set(address, null);
-  return null;
 }
 
 // Max tournament duration in days before we consider it a league
@@ -76,23 +81,8 @@ function isLikelyLeague(t: Tournament): boolean {
   return false;
 }
 
-// Default API base URL points to Lovable Cloud; change this one line to self-host:
-// VITE_API_BASE_URL=http://localhost:5000
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL
-  || `https://${import.meta.env.VITE_SUPABASE_PROJECT_ID}.supabase.co/functions/v1`;
-
 async function fetchAllPages(): Promise<Tournament[]> {
-  const apiKey = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY;
-
-  const response = await fetch(
-    `${API_BASE_URL}/tournaments`,
-    {
-      headers: {
-        'apikey': apiKey,
-        'Content-Type': 'application/json',
-      },
-    }
-  );
+  const response = await fetch(matchplayUrl("tournaments"));
 
   if (!response.ok) {
     throw new Error(`Failed to fetch tournaments: ${response.status}`);

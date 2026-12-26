@@ -1,8 +1,5 @@
 import { useState, useEffect, useCallback } from "react";
-
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL
-  || `https://${import.meta.env.VITE_SUPABASE_PROJECT_ID}.supabase.co/functions/v1`;
-const apiKey = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY;
+import { fetchMatchplay } from "@/lib/api";
 
 export interface GameData {
   gameId: number;
@@ -47,15 +44,6 @@ export interface TournamentDetails {
   activeGames: GameData[];
 }
 
-async function fetchEndpoint(endpoint: string) {
-  const res = await fetch(
-    `${API_BASE_URL}/matchplay-proxy?endpoint=${encodeURIComponent(endpoint)}`,
-    { headers: { apikey: apiKey, 'Content-Type': 'application/json' } }
-  );
-  if (!res.ok) return null;
-  return res.json();
-}
-
 export function useTournamentDetails(tournamentId: number | null) {
   const [details, setDetails] = useState<TournamentDetails | null>(null);
   const [isLoading, setIsLoading] = useState(false);
@@ -64,10 +52,10 @@ export function useTournamentDetails(tournamentId: number | null) {
     setIsLoading(true);
     try {
       const [roundsJson, gamesJson, standingsJson, tournamentJson] = await Promise.all([
-        fetchEndpoint(`tournaments/${id}/rounds`),
-        fetchEndpoint(`tournaments/${id}/games?per_page=100`),
-        fetchEndpoint(`tournaments/${id}/standings`),
-        fetchEndpoint(`tournaments/${id}?includePlayers=1`),
+        fetchMatchplay(`tournaments/${id}/rounds`),
+        fetchMatchplay(`tournaments/${id}/games`),
+        fetchMatchplay(`tournaments/${id}/standings`),
+        fetchMatchplay(`tournaments/${id}`),
       ]);
 
       const rounds: RoundData[] = (roundsJson?.data ?? []).sort(

@@ -22,5 +22,11 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Test
+        run: npm test
+
+      - name: Check PHP syntax
+        run: php -l public/api/matchplay.php
+
       - name: Build
         run: npm run build
