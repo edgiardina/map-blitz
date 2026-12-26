@@ -38,6 +38,8 @@ Do these steps before the first deploy:
 
 The API looks for `mapblitz-config.php` in each directory above the script. It makes a `mapblitz-cache` directory next to that file.
 
+cPanel writes the PHP version to `.htaccess` on the server. A deploy can replace that file. If you change the PHP version in cPanel, copy the new `cPanel-generated handler` block to `public/.htaccess`.
+
 ## Develop
 
 ```
